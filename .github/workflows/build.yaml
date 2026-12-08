@@ -2,10 +2,7 @@ name: build
 
 on:
   schedule:
-    # Not on Mondays: the weekly rebuild covers those.
-    - cron: '17 5 * * 0,2-6'
-    # Rebuilds the latest release so fixes from the Dockerfile's apk upgrade ship.
-    - cron: '17 5 * * 1'
+    - cron: '17 5 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -14,7 +11,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: build
@@ -24,13 +20,11 @@ env:
   IMAGE: ghcr.io/lgutter/temporal-ui
 
 jobs:
-  resolve:
+  build:
     runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      latest: ${{ steps.version.outputs.latest }}
-      build: ${{ steps.version.outputs.build }}
+    permissions:
+      contents: write
+      packages: write
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -43,37 +37,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
-          DAILY: ${{ github.event.schedule == '17 5 * * 0,2-6' }}
         run: |
           latest="$(gh release view -R temporalio/ui-server --json tagName -q .tagName)"
           v="${INPUT_VERSION:-$latest}"
           [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version: $v" >&2; exit 1; }
+          tags="$(skopeo list-tags "docker://$IMAGE" | jq -r '.Tags[]')"
           # Highest existing build number for this version, 0 if none. Concurrency keeps it unique.
-          n="$(skopeo list-tags "docker://$IMAGE" | jq -r '.Tags[]' \
-            | sed -n "s/^${v//./\\.}-auth-ca\.\([0-9]\+\)$/\1/p" | sort -n | tail -1)"
-          n="${n:-0}"
-          build=true
-          if [[ "$DAILY" == true && "$n" -gt 0 ]]; then
-            echo "$v is already built, skipping" | tee -a "$GITHUB_STEP_SUMMARY"
-            build=false
+          n="$(sed -n "s/^${v//./\\.}-auth-ca\.\([0-9]\+\)$/\1/p" <<<"$tags" | sort -n | tail -1)"
+          current=""
+          if grep -qx "$v-auth-ca" <<<"$tags"; then
+            current="$(skopeo inspect --format '{{.Digest}}' "docker://$IMAGE:$v-auth-ca")"
           fi
           {
             echo "version=$v"
             echo "latest=$([[ "$v" == "$latest" ]] && echo true || echo false)"
-            echo "tag=$v-auth-ca.$((n + 1))"
-            echo "build=$build"
+            echo "tag=$v-auth-ca.$(( ${n:-0} + 1 ))"
+            echo "current=$current"
           } >> "$GITHUB_OUTPUT"
 
-  build:
-    needs: resolve
-    if: needs.resolve.outputs.build == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      packages: write
-    env:
-      TAG: ${{ needs.resolve.outputs.tag }}
-    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -81,13 +62,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: temporalio/ui-server
-          ref: ${{ needs.resolve.outputs.version }}
+          ref: ${{ steps.version.outputs.version }}
           path: ui-server
           persist-credentials: false
 
       - name: Apply patch
         working-directory: ui-server
         run: git apply ../auth_ca.patch
+
+      - name: Make the build reproducible
+        working-directory: ui-server
+        run: |
+          # apk writes the wall-clock time of each run to /var/log/apk.log.
+          sed -i 's/apk upgrade --no-cache/& --no-logfile/; s/apk add --no-cache/& --no-logfile/' Dockerfile
+          if grep -E 'apk (upgrade|add)' Dockerfile | grep -qv -- --no-logfile; then
+            echo "an apk command in the Dockerfile lacks --no-logfile" >&2
+            exit 1
+          fi
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -98,34 +90,53 @@ jobs:
         working-directory: ui-server
         run: go test ./server/...
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ github.token }}
-
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build and push
+      # Pushed untagged: an unchanged image yields the existing digest and adds nothing.
+      - name: Build and push by digest
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ui-server
           pull: true
-          push: true
           provenance: false
           platforms: linux/amd64
-          tags: |
-            ${{ env.IMAGE }}:${{ env.TAG }}
-            ${{ env.IMAGE }}:${{ needs.resolve.outputs.version }}-auth-ca
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
+      - name: Compare with the current image
+        id: compare
+        env:
+          CURRENT: ${{ steps.version.outputs.current }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$DIGEST" == "$CURRENT" ]]; then
+            echo "$VERSION-auth-ca is already \`$DIGEST\`, nothing to publish" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for t in "$TAG" "$VERSION-auth-ca"; do
+            skopeo copy --preserve-digests "docker://$IMAGE@$DIGEST" "docker://$IMAGE:$t"
+          done
+
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.compare.outputs.changed == 'true'
         with:
           # v2 writes the classic .sig tag; v3's bundle format is not read by every verifier.
           cosign-release: v2.6.3
 
       - name: Sign
+        if: steps.compare.outputs.changed == 'true'
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
@@ -133,11 +144,13 @@ jobs:
         run: cosign sign --yes --tlog-upload=false --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
 
       - name: Release
+        if: steps.compare.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.build.outputs.digest }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          LATEST: ${{ needs.resolve.outputs.latest }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          LATEST: ${{ steps.version.outputs.latest }}
         run: |
           cat > notes.md <<EOF
           image: \`$IMAGE:$TAG\`, also \`$IMAGE:$VERSION-auth-ca\` until the next build of $VERSION

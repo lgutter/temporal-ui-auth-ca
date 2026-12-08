@@ -13,22 +13,26 @@ Archive this repository once
 
 ## Tags
 
-Each build is pushed under two tags:
+Each published image has two tags:
 
 - `<ui-server version>-auth-ca`, e.g. `v2.59.0-auth-ca`: moves to the newest
-  build of that version.
+  image of that version.
 - `<ui-server version>-auth-ca.<n>`, e.g. `v2.59.0-auth-ca.3`: never
-  overwritten. `n` counts builds per version.
+  overwritten. `n` counts images per version.
 
-Each build gets a GitHub release under its numbered tag, with the digest. Only
-builds of the latest ui-server release are marked latest.
+Each image gets a GitHub release under its numbered tag, with the digest. Only
+images of the latest ui-server release are marked latest.
 
 ## Builds
 
-- **daily**: builds the latest ui-server release if it has no image yet.
-- **weekly**: rebuilds the latest release, picking up Alpine package fixes.
-- **manual**: `gh workflow run build.yaml [-f version=v2.59.0]` always builds.
-  Use it to ship a base image fix without waiting for the weekly run.
+The build is reproducible: the same ui-server version, patch and Alpine
+packages give the same digest. A build that matches the current
+`<version>-auth-ca` digest publishes nothing.
+
+- **daily**: builds the latest ui-server release. A new release or an Alpine
+  package fix is published the same day.
+- **manual**: `gh workflow run build.yaml [-f version=v2.59.0]`, for an older
+  version or to publish without waiting for the daily run.
 
 ## Signature
 
