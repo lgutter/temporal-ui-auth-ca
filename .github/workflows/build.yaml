@@ -30,42 +30,39 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       latest: ${{ steps.version.outputs.latest }}
-      build: ${{ steps.check.outputs.build }}
+      build: ${{ steps.version.outputs.build }}
     steps:
-      - name: Resolve version
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          latest="$(gh release view -R temporalio/ui-server --json tagName -q .tagName)"
-          v="${INPUT_VERSION:-$latest}"
-          [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version: $v" >&2; exit 1; }
-          {
-            echo "version=$v"
-            echo "latest=$([[ "$v" == "$latest" ]] && echo true || echo false)"
-            echo "tag=$v-auth-ca.$GITHUB_RUN_NUMBER"
-          } >> "$GITHUB_OUTPUT"
-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event.schedule == '17 5 * * 0,2-6'
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ github.token }}
 
-      - name: Check for an existing image
-        id: check
+      - name: Resolve version and build number
+        id: version
         env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
           DAILY: ${{ github.event.schedule == '17 5 * * 0,2-6' }}
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [[ "$DAILY" == true ]] && skopeo list-tags "docker://$IMAGE" | grep -q "\"$VERSION-auth-ca\."; then
-            echo "$VERSION is already built, skipping" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
+          latest="$(gh release view -R temporalio/ui-server --json tagName -q .tagName)"
+          v="${INPUT_VERSION:-$latest}"
+          [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version: $v" >&2; exit 1; }
+          # Highest existing build number for this version, 0 if none. Concurrency keeps it unique.
+          n="$(skopeo list-tags "docker://$IMAGE" | jq -r '.Tags[]' \
+            | sed -n "s/^${v//./\\.}-auth-ca\.\([0-9]\+\)$/\1/p" | sort -n | tail -1)"
+          n="${n:-0}"
+          build=true
+          if [[ "$DAILY" == true && "$n" -gt 0 ]]; then
+            echo "$v is already built, skipping" | tee -a "$GITHUB_STEP_SUMMARY"
+            build=false
           fi
+          {
+            echo "version=$v"
+            echo "latest=$([[ "$v" == "$latest" ]] && echo true || echo false)"
+            echo "tag=$v-auth-ca.$((n + 1))"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -118,7 +115,9 @@ jobs:
           push: true
           provenance: false
           platforms: linux/amd64
-          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}
+            ${{ env.IMAGE }}:${{ needs.resolve.outputs.version }}-auth-ca
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -141,7 +140,7 @@ jobs:
           LATEST: ${{ needs.resolve.outputs.latest }}
         run: |
           cat > notes.md <<EOF
-          image: \`$IMAGE:$TAG\`
+          image: \`$IMAGE:$TAG\`, also \`$IMAGE:$VERSION-auth-ca\` until the next build of $VERSION
 
           digest: \`$DIGEST\`
 
