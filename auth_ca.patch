@@ -1,0 +1,259 @@
+diff --git a/config/development.yaml b/config/development.yaml
+index c2fef70354..d4949035e0 100644
+--- a/config/development.yaml
++++ b/config/development.yaml
+@@ -44,6 +44,8 @@ auth:
+       issuerUrl: "" # needed if the Issuer Url and the Provider Url are different
+       clientId: xxxxxxxxxxxxxxxxxxxx
+       clientSecret: xxxxxxxxxxxxxxxxxxxx
++      caFile:
++      caData:
+       scopes:
+         - openid
+         - profile
+diff --git a/config/docker.yaml b/config/docker.yaml
+index 2f2ea7bfcc..8999359e40 100644
+--- a/config/docker.yaml
++++ b/config/docker.yaml
+@@ -75,6 +75,8 @@ auth:
+     callbackUrl: {{ env "TEMPORAL_AUTH_CALLBACK_URL" }}
+     useIdTokenAsBearer: {{ env "TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER" | default "false" }}
+     refreshTokenDuration: {{ env "TEMPORAL_AUTH_REFRESH_TOKEN_DURATION" | default "" }}
++    caFile: {{ env "TEMPORAL_AUTH_CA" | default "" }}
++    caData: {{ env "TEMPORAL_AUTH_CA_DATA" | default "" }}
+     scopes:
+     {{- if env "TEMPORAL_AUTH_SCOPES" }}
+     {{- range env "TEMPORAL_AUTH_SCOPES" | split "," }}
+diff --git a/server/config/config.go b/server/config/config.go
+index 8c30f77b05..9bdf1fa8a8 100644
+--- a/server/config/config.go
++++ b/server/config/config.go
+@@ -171,6 +171,10 @@ type (
+ 		// this value is ignored. If neither is available, a 7 day default applies.
+ 		// Example values: "8h", "24h", "168h" (1 week).
+ 		RefreshTokenDuration time.Duration `yaml:"refreshTokenDuration"`
++		// CaFile - optional custom CA bundle for contacting the auth provider
++		CaFile string `yaml:"caFile"`
++		// CaData - optional base64-encoded CA bundle for contacting the auth provider
++		CaData string `yaml:"caData"`
+ 	}
+ 
+ 	Codec struct {
+diff --git a/server/route/auth.go b/server/route/auth.go
+index cdbc133077..22d2ad04ba 100644
+--- a/server/route/auth.go
++++ b/server/route/auth.go
+@@ -23,6 +23,7 @@
+ package route
+ 
+ import (
++	"crypto/tls"
+ 	"encoding/base64"
+ 	"encoding/json"
+ 	"errors"
+@@ -38,6 +39,7 @@ import (
+ 	"github.com/labstack/echo/v4"
+ 	"github.com/temporalio/ui-server/v2/server/auth"
+ 	"github.com/temporalio/ui-server/v2/server/config"
++	"github.com/temporalio/ui-server/v2/server/rpc"
+ 	"golang.org/x/net/context"
+ 	"golang.org/x/oauth2"
+ )
+@@ -75,15 +77,17 @@ func SetAuthRoutes(e *echo.Echo, cfgProvider *config.ConfigProviderWithRefresh)
+ 	ctx := context.Background()
+ 	serverCfg, err := cfgProvider.GetConfig()
+ 	if err != nil {
+-		fmt.Printf("unable to get auth config: %s\n", err)
++		log.Printf("unable to get auth config: %s\n", err)
++		return
+ 	}
+ 
+ 	if !serverCfg.Auth.Enabled {
+ 		return
+ 	}
+ 
+-	if len(serverCfg.Auth.Providers) == 0 {
+-		log.Fatal(`auth providers configuration is empty. Configure an auth provider or disable auth`)
++	err = validateAuthConfig(&serverCfg.Auth)
++	if err != nil {
++		log.Fatalf("invalid auth config: %s\n", err)
+ 	}
+ 
+ 	providerCfg := serverCfg.Auth.Providers[0] // only single provider is currently supported
+@@ -91,6 +95,22 @@ func SetAuthRoutes(e *echo.Echo, cfgProvider *config.ConfigProviderWithRefresh)
+ 	if len(providerCfg.IssuerUrl) > 0 {
+ 		ctx = oidc.InsecureIssuerURLContext(ctx, providerCfg.IssuerUrl)
+ 	}
++
++	// Configure HTTP client (with timeout) and optional custom CA if provided via caFile or caData
++	httpClient := &http.Client{
++		Timeout: 30 * time.Second,
++	}
++	if providerCfg.CaFile != "" || providerCfg.CaData != "" {
++		caCertPool, err := rpc.LoadCACert(providerCfg.CaFile, providerCfg.CaData)
++		if err != nil {
++			log.Fatalf("Unable to load auth CA certificate: %s\n", err)
++		}
++		transport := http.DefaultTransport.(*http.Transport).Clone()
++		transport.TLSClientConfig = &tls.Config{RootCAs: caCertPool}
++		httpClient.Transport = transport
++	}
++	ctx = oidc.ClientContext(ctx, httpClient)
++
+ 	provider, err := oidc.NewProvider(ctx, providerCfg.ProviderURL)
+ 	if err != nil {
+ 		log.Fatal(err)
+@@ -417,3 +437,16 @@ type Nonce struct {
+ 	Nonce     string `json:"nonce"`
+ 	ReturnURL string `json:"return_url"`
+ }
++
++func validateAuthConfig(cfg *config.Auth) error {
++	if len(cfg.Providers) == 0 {
++		return fmt.Errorf(`auth providers configuration is empty. Configure an auth provider or disable auth`)
++	}
++	for _, providerCfg := range cfg.Providers {
++		if providerCfg.CaFile != "" && providerCfg.CaData != "" {
++			return fmt.Errorf("cannot specify Auth CA file and CA data at the same time")
++		}
++	}
++
++	return nil
++}
+diff --git a/server/route/auth_test.go b/server/route/auth_test.go
+index 1db575bfd1..efc5ad36d4 100644
+--- a/server/route/auth_test.go
++++ b/server/route/auth_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/assert"
++	"github.com/temporalio/ui-server/v2/server/config"
+ )
+ 
+ func TestCookieSecureForCallbackURL(t *testing.T) {
+@@ -63,3 +64,42 @@ func TestCookieSecureForCallbackURL(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestValidateAuthConfig_NoProviders(t *testing.T) {
++	err := validateAuthConfig(&config.Auth{
++		Enabled:   true,
++		Providers: []config.AuthProvider{},
++	})
++
++	assert.Error(t, err)
++}
++
++func TestValidateAuthConfig_CaFileAndCaDataMutuallyExclusive(t *testing.T) {
++	err := validateAuthConfig(&config.Auth{
++		Enabled: true,
++		Providers: []config.AuthProvider{
++			{
++				CaFile: "file",
++				CaData: "data",
++			},
++		},
++	})
++
++	assert.Error(t, err)
++}
++
++func TestValidateAuthConfig_ValidConfig(t *testing.T) {
++	err := validateAuthConfig(&config.Auth{
++		Enabled: true,
++		Providers: []config.AuthProvider{
++			{
++				ProviderURL: "https://example.com",
++				ClientID:    "id",
++				CallbackURL: "https://example.com/callback",
++				CaFile:      "file",
++			},
++		},
++	})
++
++	assert.NoError(t, err)
++}
+diff --git a/server/rpc/tls.go b/server/rpc/tls.go
+index 7d28583a51..924d625427 100644
+--- a/server/rpc/tls.go
++++ b/server/rpc/tls.go
+@@ -88,7 +88,7 @@ func CreateTLSConfig(address string, cfg *config.TLS) (*tls.Config, error) {
+ 	}
+ 
+ 	if configureCertPool {
+-		caCertPool, err := loadCACert(cfg)
++		caCertPool, err := LoadCACert(cfg.CaFile, cfg.CaData)
+ 		if err != nil {
+ 			log.Fatalf("Unable to load server CA certificate")
+ 			return nil, err
+@@ -116,9 +116,12 @@ func CreateTLSConfig(address string, cfg *config.TLS) (*tls.Config, error) {
+ 	return tlsConfig, nil
+ }
+ 
+-func loadCACert(cfg *config.TLS) (caPool *x509.CertPool, err error) {
+-	pathOrUrl := cfg.CaFile
+-	caData := cfg.CaData
++// LoadCACert loads a CA certificate bundle from a file path or HTTPS URL, or from base64-encoded data,
++// and returns a certificate pool containing the parsed certificates.
++func LoadCACert(pathOrUrl string, caData string) (caPool *x509.CertPool, err error) {
++	if pathOrUrl == "" && caData == "" {
++		return nil, errors.New("no CA certificate source provided")
++	}
+ 
+ 	caPool = x509.NewCertPool()
+ 	var caBytes []byte
+diff --git a/server/rpc/tls_test.go b/server/rpc/tls_test.go
+new file mode 100644
+index 0000000000..297d450613
+--- /dev/null
++++ b/server/rpc/tls_test.go
+@@ -0,0 +1,47 @@
++package rpc
++
++import (
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"encoding/pem"
++	"math/big"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestLoadCACert_FromBase64Data(t *testing.T) {
++	caData := base64.StdEncoding.EncodeToString(generateCAPEM(t))
++
++	pool, err := LoadCACert("", caData)
++	assert.NoError(t, err)
++	assert.NotNil(t, pool)
++}
++
++func TestLoadCACert_EmptyInputsError(t *testing.T) {
++	pool, err := LoadCACert("", "")
++	assert.EqualError(t, err, "no CA certificate source provided")
++	assert.Nil(t, pool)
++}
++
++func generateCAPEM(t *testing.T) []byte {
++	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	assert.NoError(t, err)
++
++	template := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: "ca"},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(time.Hour),
++		IsCA:                  true,
++		BasicConstraintsValid: true,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	assert.NoError(t, err)
++
++	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
++}
