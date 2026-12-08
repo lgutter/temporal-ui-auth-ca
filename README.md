@@ -14,7 +14,8 @@ Archive this repository once
 ## Tags
 
 `<ui-server version>-auth-ca.<run number>`, for example `v2.59.0-auth-ca.12`.
-Tags are never overwritten. Each run's summary shows the tag and digest.
+Tags are never overwritten. Each image gets a GitHub release with its tag and
+digest; only images of the latest ui-server release are marked latest.
 
 ## Builds
 
